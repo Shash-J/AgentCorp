@@ -80,14 +80,21 @@ Goal: deliver a reproducible, high-standard open-source developer preview releas
 - Strict typechecking for production and test sources with a production-only build configuration
 - Package-boundary regression assertions for the npm tarball
 
-## Milestone 3 — adapters and interoperability (next)
+## Milestone 3 — adapters, developer ergonomics, and interoperability (in progress)
 
-- Tested setup guides for Codex, Gemini, Claude Code, VS Code, and Cursor
-- Agent Card export and an A2A compatibility adapter
-- HTTP artifact content store with size limits and streaming
-- Pluggable policy match dimensions
-- OpenTelemetry traces and metrics
-- Host-specific notification or runner adapters that can wake idle agents when approved work arrives
+Completed in `0.2.0` foundation:
+- Zero-friction setup generator (`agentcorp setup --client <...> --role <...> [--write]`) for Codex, Antigravity, Claude Desktop, Claude Code, Cursor, VS Code, and generic MCP hosts, plus `init --template <pair|trio|solo>`
+- Operator productivity CLI: `agentcorp queue`, `agentcorp tasks`, `agentcorp watch` (live SSE stream), `agentcorp card`, and project-scoped `--config` path derivation across all CLI & `doctor` commands
+- MCP Resources (`agentcorp://role/self`, `agentcorp://work-queue`) and MCP Prompts (`work-loop`, `handoff-report`) proxied over stdio and HTTP
+- A2A-compatible Agent Card export (`/.well-known/agent-card.json` and `/api/agent-card`)
+- HTTP artifact content download/streaming (`GET /api/artifacts/:id/content`) with `ETag` and `X-Content-Hash`
+- Transactional work-dispatch outbox (`dispatch_outbox`, migration v8), global runner kill switch (`runner_controls`), lease-based `OutboxRunner` with bounded exponential backoff & circuit breaker, and `webhook` / `command` wake adapters (`agentcorp runner ...`, `agentcorp start --with-runner`)
+- Upgraded Web Console with seamless `#token=` auth, policy rule creator modal, task creator modal, artifact viewer/download modal, live presence SSE refresh, and cross-tab search
+
+Remaining for Milestone 3 exit:
+- Pluggable policy match dimensions (e.g., payload fields, capability tags, custom predicates)
+- OpenTelemetry traces and metrics (`/metrics` + OTLP export)
+- Full A2A task/message bridge endpoint and host-tested three-vendor workflow verification
 
 Exit criteria: three vendor-distinct agents complete the same workflow without
 custom broker code.

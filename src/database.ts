@@ -12,6 +12,8 @@ import type {
   InitialPolicy,
   MaintenanceLogRecord,
   MessageRecord,
+  OutboxRecord,
+  OutboxStatus,
   PaginatedResult,
   PaginationOptions,
   PendingApproval,
@@ -19,7 +21,9 @@ import type {
   PruneOptions,
   PruneResult,
   RolePresence,
+  RunnerControlState,
   TaskRecord,
+  WakeEvent,
 } from "./types.js";
 
 export const DEFAULT_PAGE_LIMIT = 50;
@@ -1545,6 +1549,174 @@ export class AgentCorpDatabase {
     items.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.artifactId.localeCompare(b.artifactId));
     return items;
   }
+
+  insertOutboxItem(item: OutboxRecord): boolean {
+    const res = this.db.prepare(`
+      INSERT OR IGNORE INTO dispatch_outbox (
+        outbox_id, event_type, target_role, task_id, message_id, payload,
+        status, attempts, max_attempts, lease_owner, lease_expires_at,
+        idempotency_key, last_error, next_attempt_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      item.outboxId,
+      item.eventType,
+      item.targetRole,
+      item.taskId,
+      item.messageId,
+      JSON.stringify(item.payload ?? null),
+      item.status,
+      item.attempts,
+      item.maxAttempts,
+      item.leaseOwner,
+      item.leaseExpiresAt,
+      item.idempotencyKey,
+      item.lastError,
+      item.nextAttemptAt,
+      item.createdAt,
+      item.updatedAt,
+    );
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getOutboxItem(outboxId: string): OutboxRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM dispatch_outbox WHERE outbox_id = ?").get(outboxId) as Row | undefined;
+    return row ? mapOutbox(row) : undefined;
+  }
+
+  listOutboxItems(status?: OutboxStatus, limit = 100): OutboxRecord[] {
+    const safeLimit = parseLimit(limit, 100, MAX_PAGE_LIMIT);
+    const rows = status
+      ? (this.db.prepare(`
+          SELECT * FROM dispatch_outbox WHERE status = ? ORDER BY created_at DESC, outbox_id DESC LIMIT ?
+        `).all(status, safeLimit) as Row[])
+      : (this.db.prepare(`
+          SELECT * FROM dispatch_outbox ORDER BY created_at DESC, outbox_id DESC LIMIT ?
+        `).all(safeLimit) as Row[]);
+    return rows.map(mapOutbox);
+  }
+
+  claimNextOutboxItem(leaseOwner: string, leaseDurationMs: number, nowIso: string): OutboxRecord | undefined {
+    return this.transaction(() => {
+      const control = this.getRunnerControl();
+      if (control.paused) return undefined;
+
+      const row = this.db.prepare(`
+        SELECT * FROM dispatch_outbox
+        WHERE attempts < max_attempts
+          AND (
+            (status = 'pending' AND next_attempt_at <= ?)
+            OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+          )
+        ORDER BY next_attempt_at ASC, created_at ASC
+        LIMIT 1
+      `).get(nowIso, nowIso) as Row | undefined;
+
+      if (!row) return undefined;
+      const outboxId = String(row.outbox_id);
+      const leaseExpiresAt = new Date(new Date(nowIso).getTime() + leaseDurationMs).toISOString();
+      this.db.prepare(`
+        UPDATE dispatch_outbox
+        SET status = 'leased',
+            attempts = attempts + 1,
+            lease_owner = ?,
+            lease_expires_at = ?,
+            updated_at = ?
+        WHERE outbox_id = ?
+      `).run(leaseOwner, leaseExpiresAt, nowIso, outboxId);
+
+      return this.getOutboxItem(outboxId);
+    });
+  }
+
+  completeOutboxItem(outboxId: string, nowIso: string): OutboxRecord | undefined {
+    this.db.prepare(`
+      UPDATE dispatch_outbox
+      SET status = 'completed',
+          lease_owner = NULL,
+          lease_expires_at = NULL,
+          last_error = NULL,
+          updated_at = ?
+      WHERE outbox_id = ?
+    `).run(nowIso, outboxId);
+    return this.getOutboxItem(outboxId);
+  }
+
+  failOutboxItem(outboxId: string, errorMessage: string, nextAttemptAtIso: string, nowIso: string): OutboxRecord | undefined {
+    const existing = this.getOutboxItem(outboxId);
+    if (!existing) return undefined;
+    const exhausted = existing.attempts >= existing.maxAttempts;
+    const nextStatus: OutboxStatus = exhausted ? "failed" : "pending";
+    this.db.prepare(`
+      UPDATE dispatch_outbox
+      SET status = ?,
+          lease_owner = NULL,
+          lease_expires_at = NULL,
+          last_error = ?,
+          next_attempt_at = ?,
+          updated_at = ?
+      WHERE outbox_id = ?
+    `).run(nextStatus, errorMessage.slice(0, 1000), nextAttemptAtIso, nowIso, outboxId);
+    return this.getOutboxItem(outboxId);
+  }
+
+  cancelOutboxItem(outboxId: string, nowIso: string): OutboxRecord | undefined {
+    this.db.prepare(`
+      UPDATE dispatch_outbox
+      SET status = 'cancelled',
+          lease_owner = NULL,
+          lease_expires_at = NULL,
+          updated_at = ?
+      WHERE outbox_id = ? AND status IN ('pending', 'leased')
+    `).run(nowIso, outboxId);
+    return this.getOutboxItem(outboxId);
+  }
+
+  getRunnerControl(): RunnerControlState {
+    const row = this.db.prepare("SELECT paused, reason, updated_at FROM runner_controls WHERE id = 'global'").get() as
+      | { paused: number; reason: string | null; updated_at: string }
+      | undefined;
+    if (!row) {
+      return { paused: false, reason: null, updatedAt: new Date().toISOString() };
+    }
+    return {
+      paused: Boolean(row.paused),
+      reason: row.reason ?? null,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  setRunnerPaused(paused: boolean, reason: string | null, nowIso: string): RunnerControlState {
+    this.db.prepare(`
+      INSERT INTO runner_controls (id, paused, reason, updated_at)
+      VALUES ('global', ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        paused = excluded.paused,
+        reason = excluded.reason,
+        updated_at = excluded.updated_at
+    `).run(paused ? 1 : 0, reason, nowIso);
+    return this.getRunnerControl();
+  }
+}
+
+function mapOutbox(row: Row): OutboxRecord {
+  return {
+    outboxId: String(row.outbox_id),
+    eventType: String(row.event_type) as WakeEvent,
+    targetRole: String(row.target_role),
+    taskId: row.task_id === null ? null : String(row.task_id),
+    messageId: row.message_id === null ? null : String(row.message_id),
+    payload: json(row.payload),
+    status: String(row.status) as OutboxStatus,
+    attempts: Number(row.attempts),
+    maxAttempts: Number(row.max_attempts),
+    leaseOwner: row.lease_owner === null ? null : String(row.lease_owner),
+    leaseExpiresAt: row.lease_expires_at === null ? null : String(row.lease_expires_at),
+    idempotencyKey: String(row.idempotency_key),
+    lastError: row.last_error === null ? null : String(row.last_error),
+    nextAttemptAt: String(row.next_attempt_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
 }
 
 export function policyFromConfig(

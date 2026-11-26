@@ -21,18 +21,31 @@ Creates a starter `org.toml` and initializes credentials under `.agentcorp/crede
 
 * **Options**:
   * `--force`: Overwrite existing files.
+  * `--template <name>`: Starter organization template (`pair`, `trio`, or `solo`; default: `pair`).
+
+### `agentcorp setup`
+Generates host-specific MCP configuration snippets and tailored standing role instructions.
+
+* **Options**:
+  * `--client <client>` *(required)*: `claude-desktop`, `claude-code`, `cursor`, `codex`, `antigravity`, `vscode`, or `generic`.
+  * `--role <id>` *(required)*: Role identity from `org.toml`.
+  * `--write`: Merge into workspace config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
+  * `--out <path>`: Merge/write JSON config to a specific file path.
+  * `--binary`: Emit `agentcorp` binary command instead of `node <dist/cli.js>`.
+  * `--json`: Output structured JSON.
 
 ### `agentcorp validate`
 Validates `org.toml` syntax, role graphs, peer connectivity, and policy schemas.
 
 ### `agentcorp start`
-Starts the central broker daemon hosting Streamable HTTP MCP (`/mcp`), Admin REST API (`/api/*`), and real-time SSE (`/api/events`).
+Starts the central broker daemon hosting Streamable HTTP MCP (`/mcp`), Admin REST API (`/api/*`), Agent Card (`/.well-known/agent-card.json`), and real-time SSE (`/api/events`).
 
 * **Options**:
   * `--port <number>`: HTTP port to listen on. The default `0` asks the operating system for an available local port and records the selection in `.agentcorp/daemon.json`.
   * `--host <string>`: Host address to bind to (default: `127.0.0.1`).
   * `--daemon`: Runs detached in the background.
   * `--daemon-file <path>`: Overrides the daemon control-file location.
+  * `--with-runner`: Enables the background outbox wake runner for roles with `wake.mode` configured.
 
 ### `agentcorp stop`
 Sends a graceful termination signal (`SIGTERM`) to the running background daemon.
@@ -131,3 +144,15 @@ Prunes terminal, resolved history (completed/failed/cancelled tasks, associated 
 
 ### `agentcorp compact`
 Executes an immediate SQLite WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`) and compaction (`VACUUM`) to reclaim disk space from pruned records and truncate write-ahead logs.
+
+---
+
+## 7. Developer Inspection, Agent Card & Wake Runner
+
+* `agentcorp queue <role-id>`: Inspect a role's prioritized work queue without modifying role presence.
+* `agentcorp tasks list`: List all tasks.
+* `agentcorp tasks create --title <text> [--description <text>] [--assigned-to <role>] [--by <role>]`: Create a coordinated task from the CLI.
+* `agentcorp tasks thread <task-id>`: View all messages in a task thread.
+* `agentcorp watch [--json]`: Stream live broker domain events over SSE in the terminal.
+* `agentcorp card [--url <base-url>]`: Export the A2A-compatible Agent Card JSON.
+* `agentcorp runner status|pause|resume|tick|outbox`: Inspect and control the transactional wake outbox and runner kill switch.

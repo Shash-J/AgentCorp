@@ -139,6 +139,22 @@ describe("AgentCorp MCP server", () => {
         task: { status: "in_progress" },
         pendingApproval: false,
       });
+
+      const resources = await developerClient.listResources();
+      expect(resources.resources.map((r) => r.uri)).toEqual(expect.arrayContaining([
+        "agentcorp://role/self",
+        "agentcorp://work-queue",
+      ]));
+      const roleSelf = await developerClient.readResource({ uri: "agentcorp://role/self" });
+      expect(roleSelf.contents[0] && "text" in roleSelf.contents[0] ? roleSelf.contents[0].text : "").toContain("developer");
+
+      const prompts = await architectClient.listPrompts();
+      expect(prompts.prompts.map((p) => p.name)).toEqual(expect.arrayContaining([
+        "work-loop",
+        "handoff-report",
+      ]));
+      const loopPrompt = await architectClient.getPrompt({ name: "work-loop" });
+      expect(loopPrompt.messages[0]?.content.type === "text" ? loopPrompt.messages[0].content.text : "").toContain("get_work_queue");
     } finally {
       await architectClient.close();
       await developerClient.close();

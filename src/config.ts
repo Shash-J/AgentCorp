@@ -30,6 +30,24 @@ export function parseOrgConfig(raw: string): OrgConfig {
         );
       }
     }
+    if (role.wake) {
+      if (role.wake.mode === "webhook") {
+        invariant(role.wake.url, "INVALID_CONFIG", `Role ${role.id} wake.mode="webhook" requires wake.url`);
+        const parsedUrl = new URL(role.wake.url);
+        invariant(
+          parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:",
+          "INVALID_CONFIG",
+          `Role ${role.id} wake.url must use http or https`,
+        );
+      }
+      if (role.wake.mode === "command") {
+        invariant(
+          role.wake.command && role.wake.command.length > 0,
+          "INVALID_CONFIG",
+          `Role ${role.id} wake.mode="command" requires a non-empty wake.command array`,
+        );
+      }
+    }
   }
 
   if (result.data.limits?.default_page_size !== undefined && result.data.limits?.max_page_size !== undefined) {

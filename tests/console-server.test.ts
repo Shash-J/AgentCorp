@@ -142,5 +142,43 @@ describe("Console Server & SSE", () => {
     expect(detailRes.status).toBe(200);
     const detail = await detailRes.json() as { content: string };
     expect(detail.content).toBe('{"ok":true}');
+
+    const rawRes = await fetch(`${server.getUrl()}/api/artifacts/${artifacts[0]!.artifactId}/content?download=1`, {
+      headers: { Authorization: `Bearer ${creds.adminToken}` },
+    });
+    expect(rawRes.status).toBe(200);
+    expect(rawRes.headers.get("content-type")).toContain("application/json");
+    expect(rawRes.headers.get("content-disposition")).toContain("spec.json");
+    expect(rawRes.headers.get("x-content-hash")).toBeTruthy();
+    expect(await rawRes.text()).toBe('{"ok":true}');
+  });
+
+  it("serves A2A-compatible agent card, admin task creation, and non-intrusive queue inspection", async () => {
+    const cardRes = await fetch(`${server.getUrl()}/.well-known/agent-card.json`);
+    expect(cardRes.status).toBe(200);
+    const card = await cardRes.json() as { name: string; roles: Array<{ id: string }>; endpoints: { mcp: string } };
+    expect(card.name).toBe("Console Test Corp");
+    expect(card.roles.map((r) => r.id)).toEqual(["architect", "developer"]);
+    expect(card.endpoints.mcp).toContain("/mcp");
+
+    const createRes = await fetch(`${server.getUrl()}/api/tasks`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${creds.adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ title: "Created from Console", assignedTo: "developer" }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = await createRes.json() as { taskId: string; status: string };
+    expect(created.status).toBe("proposed");
+
+    const queueRes = await fetch(`${server.getUrl()}/api/queue/developer`, {
+      headers: { Authorization: `Bearer ${creds.adminToken}` },
+    });
+    expect(queueRes.status).toBe(200);
+    const queue = await queueRes.json() as { roleId: string; presence: Array<{ roleId: string }> };
+    expect(queue.roleId).toBe("developer");
+    expect(queue.presence.some((p) => p.roleId === "developer")).toBe(false);
   });
 });

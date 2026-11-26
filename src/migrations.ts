@@ -225,6 +225,47 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 8,
+    name: "add_dispatch_outbox_and_runner_controls",
+    up: (db: DatabaseSync) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS dispatch_outbox (
+          outbox_id TEXT PRIMARY KEY,
+          event_type TEXT NOT NULL,
+          target_role TEXT NOT NULL,
+          task_id TEXT,
+          message_id TEXT,
+          payload TEXT NOT NULL,
+          status TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          lease_owner TEXT,
+          lease_expires_at TEXT,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          last_error TEXT,
+          next_attempt_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS idx_dispatch_outbox_claim
+          ON dispatch_outbox(status, next_attempt_at, created_at);
+
+        CREATE TABLE IF NOT EXISTS runner_controls (
+          id TEXT PRIMARY KEY,
+          paused INTEGER NOT NULL DEFAULT 0,
+          reason TEXT,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+      `);
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT OR IGNORE INTO runner_controls (id, paused, reason, updated_at)
+        VALUES ('global', 0, NULL, ?)
+      `).run(now);
+    },
+  },
 ];
 
 export function ensureMigrationTable(db: DatabaseSync): void {

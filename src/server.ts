@@ -9,7 +9,9 @@ import { ensureCredentials, resolveCallerFromToken, type CredentialsFile } from 
 import { AgentCorpDatabase } from "./database.js";
 import { AgentCorpError } from "./errors.js";
 import { createMcpServer } from "./mcp.js";
-import type { InitialPolicy, OrgConfig } from "./types.js";
+import { OutboxRunner } from "./runner.js";
+import { buildAgentCard } from "./setup.js";
+import type { InitialPolicy, OrgConfig, OutboxStatus } from "./types.js";
 
 function getConsoleAsset(fileName: string): { content: string; contentType: string } | null {
   const ext = fileName.endsWith(".css")
@@ -51,6 +53,8 @@ export interface ServerOptions {
   daemonFilePath?: string;
   auditOnShutdown?: boolean;
   maxBodySizeBytes?: number;
+  enableRunner?: boolean;
+  runnerPollIntervalMs?: number;
 }
 
 async function nodeRequestToWebRequest(
@@ -128,6 +132,9 @@ export class AgentCorpServer {
   private host = "127.0.0.1";
   private startedAt: string | null = null;
   private auditOnShutdown: boolean;
+  private readonly enableRunner: boolean;
+  private readonly runnerPollIntervalMs: number;
+  private runner: OutboxRunner | null = null;
 
   constructor(
     broker: AgentCorpBroker,
@@ -144,6 +151,8 @@ export class AgentCorpServer {
       ? (options.daemonFilePath ? resolve(options.daemonFilePath) : null)
       : null;
     this.auditOnShutdown = options.auditOnShutdown ?? true;
+    this.enableRunner = options.enableRunner ?? false;
+    this.runnerPollIntervalMs = options.runnerPollIntervalMs ?? 1000;
     this.maxBodySizeBytes = options.maxBodySizeBytes ?? broker.config.limits?.max_request_body_bytes ?? DEFAULT_MAX_BODY_SIZE_BYTES;
     this.broker.on("event", this.eventListener);
   }
@@ -235,10 +244,22 @@ export class AgentCorpServer {
       writeFileSync(this.daemonFilePath, JSON.stringify(daemonInfo, null, 2), "utf8");
     }
 
+    if (this.enableRunner) {
+      this.runner = new OutboxRunner(this.broker, {
+        brokerUrl: this.getUrl(),
+        pollIntervalMs: this.runnerPollIntervalMs,
+      });
+      this.runner.start();
+    }
+
     return daemonInfo;
   }
 
   async stop(): Promise<void> {
+    if (this.runner) {
+      this.runner.stop();
+      this.runner = null;
+    }
     if (this.sseHeartbeatInterval) {
       clearInterval(this.sseHeartbeatInterval);
       this.sseHeartbeatInterval = null;
@@ -327,7 +348,17 @@ export class AgentCorpServer {
           uptimeSeconds: this.startedAt ? Math.floor((Date.now() - new Date(this.startedAt).getTime()) / 1000) : 0,
           pendingApprovals: this.broker.listPendingApprovals().length,
           schemaVersion: this.database.getSchemaVersion(),
+          runner: {
+            enabled: this.enableRunner,
+            ...this.broker.getRunnerControl(),
+          },
         });
+        return;
+      }
+
+      // Public A2A-compatible Agent Card discovery
+      if (url.pathname === "/.well-known/agent-card.json") {
+        this.sendJson(res, 200, buildAgentCard(this.config, this.getUrl()));
         return;
       }
 
@@ -394,9 +425,20 @@ export class AgentCorpServer {
 
       this.sendJson(res, 404, { error: "NOT_FOUND", message: "Endpoint not found" });
     } catch (error) {
-      const isTooLarge = error instanceof AgentCorpError && error.code === "PAYLOAD_TOO_LARGE";
-      const status = isTooLarge ? 413 : 500;
       const code = error instanceof AgentCorpError ? error.code : "INTERNAL_ERROR";
+      let status = 500;
+      if (code === "PAYLOAD_TOO_LARGE") status = 413;
+      else if (code.endsWith("_NOT_FOUND")) status = 404;
+      else if (
+        error instanceof AgentCorpError &&
+        (code.startsWith("INVALID_") ||
+          code === "UNKNOWN_ROLE" ||
+          code === "ROUTE_FORBIDDEN" ||
+          code === "APPROVAL_RESOLVED" ||
+          code === "UNSUPPORTED_POLICY")
+      ) {
+        status = 400;
+      }
       const message = error instanceof Error ? error.message : String(error);
       this.sendJson(res, status, { error: code, message });
     }
@@ -503,6 +545,33 @@ export class AgentCorpServer {
       return;
     }
 
+    const artifactContentMatch = path.match(/^\/api\/artifacts\/([^/]+)\/content$/);
+    if (artifactContentMatch && method === "GET") {
+      const artifactId = artifactContentMatch[1]!;
+      const artifact = this.database.getArtifact(artifactId, true);
+      if (!artifact) {
+        this.sendJson(res, 404, { error: "NOT_FOUND", message: `Artifact ${artifactId} not found` });
+        return;
+      }
+      const bodyText = artifact.content ?? artifact.contentUri ?? "";
+      const lowerName = artifact.name.toLowerCase();
+      const contentType = lowerName.endsWith(".json")
+        ? "application/json; charset=utf-8"
+        : lowerName.endsWith(".md")
+          ? "text/markdown; charset=utf-8"
+          : "text/plain; charset=utf-8";
+      res.statusCode = 200;
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("ETag", `"${artifact.contentHash}"`);
+      res.setHeader("X-Content-Hash", artifact.contentHash);
+      if (url.searchParams.get("download") === "1") {
+        const safeName = artifact.name.replaceAll(/[^a-zA-Z0-9._-]/g, "_");
+        res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+      }
+      res.end(bodyText);
+      return;
+    }
+
     const artifactMatch = path.match(/^\/api\/artifacts\/([^/]+)$/);
     if (artifactMatch && method === "GET") {
       const artifactId = artifactMatch[1]!;
@@ -512,6 +581,18 @@ export class AgentCorpServer {
         return;
       }
       this.sendJson(res, 200, artifact);
+      return;
+    }
+
+    if (path === "/api/agent-card" && method === "GET") {
+      this.sendJson(res, 200, buildAgentCard(this.config, this.getUrl()));
+      return;
+    }
+
+    const queueMatch = path.match(/^\/api\/queue\/([^/]+)$/);
+    if (queueMatch && method === "GET") {
+      const roleId = decodeURIComponent(queueMatch[1]!);
+      this.sendJson(res, 200, this.broker.getWorkQueue(roleId, { touchPresence: false }));
       return;
     }
 
@@ -535,6 +616,73 @@ export class AgentCorpServer {
       res.setHeader("X-Total-Count", String(totalCount));
       if (paginated.nextCursor) res.setHeader("X-Next-Cursor", paginated.nextCursor);
       this.sendJson(res, 200, envelope ? { ...paginated, total: totalCount } : paginated.items);
+      return;
+    }
+
+    if (path === "/api/tasks" && method === "POST") {
+      const body = await this.readJsonBody<{
+        title: string;
+        description?: string;
+        assignedTo?: string;
+        createdBy?: string;
+        idempotencyKey?: string;
+      }>(req);
+      const createdBy = body.createdBy ?? this.config.roles[0]?.id ?? "architect";
+      const task = this.broker.createTask(createdBy, {
+        title: body.title,
+        ...(body.description !== undefined ? { description: body.description } : {}),
+        ...(body.assignedTo !== undefined ? { assignedTo: body.assignedTo } : {}),
+        ...(body.idempotencyKey !== undefined ? { idempotencyKey: body.idempotencyKey } : {}),
+      });
+      this.sendJson(res, 201, task);
+      return;
+    }
+
+    if (path === "/api/outbox" && method === "GET") {
+      const statusParam = url.searchParams.get("status") as OutboxStatus | null;
+      const items = this.broker.listOutbox(statusParam ?? undefined, paginationOpts.limit);
+      this.sendJson(res, 200, items);
+      return;
+    }
+
+    const outboxCancelMatch = path.match(/^\/api\/outbox\/([^/]+)\/cancel$/);
+    if (outboxCancelMatch && method === "POST") {
+      const outboxId = outboxCancelMatch[1]!;
+      const updated = this.broker.cancelOutboxItem(outboxId);
+      if (!updated) {
+        this.sendJson(res, 404, { error: "NOT_FOUND", message: `Outbox item ${outboxId} not found` });
+        return;
+      }
+      this.sendJson(res, 200, updated);
+      return;
+    }
+
+    if (path === "/api/runner/status" && method === "GET") {
+      this.sendJson(res, 200, {
+        enabled: this.enableRunner,
+        ...this.broker.getRunnerControl(),
+        pendingOutbox: this.broker.listOutbox("pending").length,
+        leasedOutbox: this.broker.listOutbox("leased").length,
+        failedOutbox: this.broker.listOutbox("failed").length,
+      });
+      return;
+    }
+
+    if (path === "/api/runner/pause" && method === "POST") {
+      const body = await this.readJsonBody<{ reason?: string }>(req);
+      this.sendJson(res, 200, this.broker.pauseRunner(body.reason));
+      return;
+    }
+
+    if (path === "/api/runner/resume" && method === "POST") {
+      this.sendJson(res, 200, this.broker.resumeRunner());
+      return;
+    }
+
+    if (path === "/api/runner/tick" && method === "POST") {
+      const runner = this.runner ?? new OutboxRunner(this.broker, { brokerUrl: this.getUrl() });
+      const result = await runner.tick();
+      this.sendJson(res, 200, result);
       return;
     }
 

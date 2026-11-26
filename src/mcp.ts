@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 import { AgentCorpBroker } from "./broker.js";
 import { AgentCorpError } from "./errors.js";
+import { buildStandingInstructions } from "./setup.js";
 import { MessageTypeSchema, TaskStatusSchema } from "./types.js";
 
 function result(value: unknown) {
@@ -291,6 +292,97 @@ export function createMcpServer(
         return { found: false, message: `Operation for key '${idempotency_key}' not found.` };
       }
       return { found: true, operation: record };
+    }),
+  );
+
+  server.registerResource(
+    "role-self",
+    "agentcorp://role/self",
+    {
+      title: "Bound AgentCorp Role Profile",
+      description: "Immutable role identity, capabilities, allowed peers, and company configuration for this connection.",
+      mimeType: "application/json",
+    },
+    (uri) => {
+      broker.touchPresence(callerRole);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify({ role, agentId, company: broker.config.company.name }, null, 2),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerResource(
+    "work-queue",
+    "agentcorp://work-queue",
+    {
+      title: "Prioritized Role Work Queue",
+      description: "Live snapshot of unread messages, active tasks, presence, and recommended next actions.",
+      mimeType: "application/json",
+    },
+    (uri) => {
+      const queue = broker.getWorkQueue(callerRole);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify(queue, null, 2),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerPrompt(
+    "work-loop",
+    {
+      title: "AgentCorp Coordination Work Loop",
+      description: "Standing instructions and role briefing for collaborating safely through AgentCorp.",
+    },
+    () => ({
+      messages: [
+        {
+          role: "user" as const,
+          content: {
+            type: "text" as const,
+            text: buildStandingInstructions(broker.config, role),
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    "handoff-report",
+    {
+      title: "Concise Evidence-Based Handoff Report",
+      description: "Template for reporting completed or blocked work without bloating chat context.",
+      argsSchema: z.object({
+        task_id: z.string().optional(),
+      }),
+    },
+    ({ task_id }) => ({
+      messages: [
+        {
+          role: "user" as const,
+          content: {
+            type: "text" as const,
+            text: [
+              `Prepare a concise AgentCorp report as role '${callerRole}'${task_id ? ` for task ${task_id}` : ""}.`,
+              "1. Store detailed diffs, test logs, or specs via `create_artifact` first.",
+              "2. Send a `report` message via `send_message` referencing the artifact IDs and including `risk_tags: [\"read_only\"]`.",
+              "3. Include only: summary of changes, verification command & observed pass/fail counts, and artifact IDs.",
+              "4. If implementation is ready for review, call `update_task_status` with `new_status: \"awaiting_review\"`.",
+            ].join("\n"),
+          },
+        },
+      ],
     }),
   );
 

@@ -415,6 +415,22 @@ export class ResilientDaemonClient {
     return this.executeWithRetry((c) => c.callTool(callParams));
   }
 
+  async listResources() {
+    return this.executeWithRetry((c) => c.listResources());
+  }
+
+  async readResource(params: { uri: string }) {
+    return this.executeWithRetry((c) => c.readResource(params));
+  }
+
+  async listPrompts() {
+    return this.executeWithRetry((c) => c.listPrompts());
+  }
+
+  async getPrompt(params: { name: string; arguments?: Record<string, string> }) {
+    return this.executeWithRetry((c) => c.getPrompt(params));
+  }
+
   async close(): Promise<void> {
     if (this.client) {
       try {
@@ -445,7 +461,7 @@ export async function createStdioProxy(options: StdioAdapterOptions): Promise<{
 
   const server = new Server(
     { name: `agentcorp-${options.role}`, version: "0.1.0" },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {}, resources: {}, prompts: {} } },
   );
 
   server.setRequestHandler("tools/list", async () => {
@@ -459,6 +475,28 @@ export async function createStdioProxy(options: StdioAdapterOptions): Promise<{
       name: params.name,
       ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
     });
+    return result as never;
+  });
+
+  server.setRequestHandler("resources/list", async () => {
+    const result = await resilientClient.listResources();
+    return result as never;
+  });
+
+  server.setRequestHandler("resources/read", async (request) => {
+    const params = request.params as { uri: string };
+    const result = await resilientClient.readResource(params);
+    return result as never;
+  });
+
+  server.setRequestHandler("prompts/list", async () => {
+    const result = await resilientClient.listPrompts();
+    return result as never;
+  });
+
+  server.setRequestHandler("prompts/get", async (request) => {
+    const params = request.params as { name: string; arguments?: Record<string, string> };
+    const result = await resilientClient.getPrompt(params);
     return result as never;
   });
 

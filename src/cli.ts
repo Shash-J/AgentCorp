@@ -12,10 +12,19 @@ import { ensureCredentials, loadCredentials } from "./credentials.js";
 import { AgentCorpDatabase } from "./database.js";
 import { recordCrashDiagnostics, RotatingLogger, runDoctor, sanitizeBrokerEventForLog } from "./diagnostics.js";
 import { AgentCorpError } from "./errors.js";
+import { OutboxRunner } from "./runner.js";
 import { AgentCorpServer, readDaemonInfo, type DaemonInfo } from "./server.js";
+import {
+  ORG_TEMPLATES,
+  buildAgentCard,
+  generateClientSetup,
+  writeWorkspaceMcpConfig,
+  type OrgTemplateName,
+  type SetupClientKind,
+} from "./setup.js";
 import { ensureDaemonRunning, isDaemonHealthy, resolveDefaultPath, runStdioAdapter } from "./stdio-adapter.js";
 import { AgentCorpTui } from "./tui.js";
-import type { InitialPolicy, PendingApproval, PolicyRule } from "./types.js";
+import type { InitialPolicy, OutboxStatus, PendingApproval, PolicyRule } from "./types.js";
 
 process.on("uncaughtException", (error) => {
   recordCrashDiagnostics(".agentcorp/crash.log", error, {
@@ -35,78 +44,35 @@ process.on("unhandledRejection", (reason) => {
   process.exit(1);
 });
 
-const SAMPLE_ORG = `[company]
-name = "My Agent Company"
-
-[limits]
-max_request_body_bytes = 2097152
-max_message_payload_bytes = 1048576
-max_artifact_bytes = 5242880
-default_page_size = 50
-max_page_size = 200
-max_audit_payload_bytes = 65536
-
-[[roles]]
-id = "architect"
-display_name = "Architect"
-model = "openai/codex"
-interface = "mcp"
-capabilities = ["propose_plan", "review", "approve_merge"]
-allowed_peers = ["developer"]
-artifact_visibility = ["architect", "developer"]
-
-[[roles]]
-id = "developer"
-display_name = "Developer"
-model = "any/mcp-capable-agent"
-interface = "mcp"
-capabilities = ["write_code", "run_tests", "report"]
-allowed_peers = ["architect"]
-artifact_visibility = ["architect", "developer"]
-
-# Higher priority rules win. If no rule matches, human approval is required.
-[[policies]]
-id = "gate-critical-proposals"
-subject = "message"
-message_type = "proposal"
-priority = 200
-action = "require_human"
-
-[[policies]]
-id = "allow-read-only-status-updates"
-subject = "message"
-message_type = "status_update"
-priority = 100
-risk_tags = ["read_only"]
-action = "auto_approve"
-
-[[policies]]
-id = "allow-read-only-reports"
-subject = "message"
-message_type = "report"
-priority = 100
-risk_tags = ["read_only"]
-action = "auto_approve"
-
-[[policies]]
-id = "allow-progress-updates"
-subject = "task"
-priority = 50
-to_status = "in_progress"
-action = "auto_approve"
-
-[[policies]]
-id = "gate-task-completion"
-subject = "task"
-priority = 100
-to_status = "completed"
-action = "require_human"
-`;
-
 interface GlobalOptions {
   config: string;
   db: string;
   credentials?: string | undefined;
+}
+
+interface ResolvedProjectPaths {
+  configPath: string;
+  dbPath: string;
+  credentialsPath: string;
+  daemonFilePath: string;
+}
+
+function resolveProjectPaths(options: GlobalOptions): ResolvedProjectPaths {
+  const configSource = program.getOptionValueSource("config");
+  const dbSource = program.getOptionValueSource("db");
+  const configPath = resolve(options.config);
+  const pathOpts = {
+    configPath: configSource === "cli" || dbSource !== "cli" ? options.config : undefined,
+    dbPath: dbSource === "cli" ? options.db : undefined,
+  };
+  const dbPath = dbSource === "cli"
+    ? resolve(options.db)
+    : resolveDefaultPath(pathOpts, "agentcorp.db");
+  const credentialsPath = options.credentials
+    ? resolve(options.credentials)
+    : resolveDefaultPath(pathOpts, "credentials.json");
+  const daemonFilePath = resolveDefaultPath(pathOpts, "daemon.json");
+  return { configPath, dbPath, credentialsPath, daemonFilePath };
 }
 
 function output(value: unknown): void {
@@ -122,6 +88,7 @@ interface DaemonHealth {
 
 async function refreshDaemonInfo(
   recorded: DaemonInfo,
+  daemonFilePath: string,
 ): Promise<{ info: DaemonInfo; health: DaemonHealth; controlFileRepaired: boolean } | null> {
   try {
     const res = await fetch(`${recorded.url}/health`, { signal: AbortSignal.timeout(1500) });
@@ -133,7 +100,7 @@ async function refreshDaemonInfo(
     let controlFileRepaired = false;
     if (changed) {
       try {
-        writeFileSync(resolve(".agentcorp/daemon.json"), JSON.stringify(info, null, 2), "utf8");
+        writeFileSync(daemonFilePath, JSON.stringify(info, null, 2), "utf8");
         controlFileRepaired = true;
       } catch {
         // Health remains authoritative even if the local control file cannot be repaired.
@@ -146,30 +113,37 @@ async function refreshDaemonInfo(
 }
 
 async function resolveDaemonInfo(
+  options?: GlobalOptions,
   explicitUrl?: string,
+  explicitDaemonFile?: string,
 ): Promise<{ info: DaemonInfo; health: DaemonHealth; controlFileRepaired: boolean } | null> {
-  const recorded = readDaemonInfo();
+  const daemonFilePath = explicitDaemonFile
+    ? resolve(explicitDaemonFile)
+    : options
+      ? resolveProjectPaths(options).daemonFilePath
+      : resolve(".agentcorp/daemon.json");
+  const recorded = readDaemonInfo(daemonFilePath);
   if (recorded) {
-    const refreshed = await refreshDaemonInfo(recorded);
+    const refreshed = await refreshDaemonInfo(recorded, daemonFilePath);
     if (refreshed) return refreshed;
   }
-  const candidateUrl = explicitUrl ?? "http://127.0.0.1:54321";
+  if (!explicitUrl) return null;
   try {
-    const res = await fetch(`${candidateUrl}/health`, { signal: AbortSignal.timeout(1500) });
+    const res = await fetch(`${explicitUrl}/health`, { signal: AbortSignal.timeout(1500) });
     if (!res.ok) return null;
     const health = (await res.json()) as DaemonHealth;
     if (health.status !== "ok" || !Number.isInteger(health.pid) || !health.startedAt) return null;
-    const parsed = new URL(candidateUrl);
+    const parsed = new URL(explicitUrl);
     const info: DaemonInfo = {
       pid: health.pid,
       port: Number(parsed.port || 54321),
       host: parsed.hostname,
-      url: candidateUrl,
+      url: explicitUrl,
       startedAt: health.startedAt,
     };
     let controlFileRepaired = false;
     try {
-      writeFileSync(resolve(".agentcorp/daemon.json"), JSON.stringify(info, null, 2), "utf8");
+      writeFileSync(daemonFilePath, JSON.stringify(info, null, 2), "utf8");
       controlFileRepaired = true;
     } catch {
       // Best effort
@@ -181,8 +155,9 @@ async function resolveDaemonInfo(
 }
 
 function openBroker(options: GlobalOptions): { broker: AgentCorpBroker; db: AgentCorpDatabase } {
-  const config = loadOrgConfig(options.config);
-  const db = new AgentCorpDatabase(options.db, {
+  const paths = resolveProjectPaths(options);
+  const config = loadOrgConfig(paths.configPath);
+  const db = new AgentCorpDatabase(paths.dbPath, {
     ...(config.limits?.default_page_size !== undefined ? { defaultPageSize: config.limits.default_page_size } : {}),
     ...(config.limits?.max_page_size !== undefined ? { maxPageSize: config.limits.max_page_size } : {}),
   });
@@ -190,10 +165,10 @@ function openBroker(options: GlobalOptions): { broker: AgentCorpBroker; db: Agen
 }
 
 async function getAdminClient(options: GlobalOptions) {
-  const live = await resolveDaemonInfo();
+  const paths = resolveProjectPaths(options);
+  const live = await resolveDaemonInfo(options);
   if (live) {
-    const credPath = options.credentials ?? resolveDefaultPath({ configPath: options.config, dbPath: options.db }, "credentials.json");
-    const creds = loadCredentials(credPath);
+    const creds = loadCredentials(paths.credentialsPath);
     const adminToken = creds?.adminToken;
     if (adminToken) {
       const headers = {
@@ -202,6 +177,8 @@ async function getAdminClient(options: GlobalOptions) {
       };
       return {
         isDaemon: true,
+        daemonUrl: live.info.url,
+        adminToken,
         listApprovals: async () =>
           (await (await fetch(`${live.info.url}/api/approvals`, { headers })).json()) as PendingApproval[],
         approve: async (id: string, note?: string, payload?: unknown) =>
@@ -237,6 +214,46 @@ async function getAdminClient(options: GlobalOptions) {
               headers,
             })
           ).json(),
+        listTasks: async () =>
+          await (await fetch(`${live.info.url}/api/tasks`, { headers })).json(),
+        createTask: async (body: { title: string; description?: string; assignedTo?: string; createdBy?: string }) =>
+          await (
+            await fetch(`${live.info.url}/api/tasks`, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(body),
+            })
+          ).json(),
+        getQueue: async (roleId: string) =>
+          await (await fetch(`${live.info.url}/api/queue/${encodeURIComponent(roleId)}`, { headers })).json(),
+        runnerStatus: async () =>
+          await (await fetch(`${live.info.url}/api/runner/status`, { headers })).json(),
+        runnerPause: async (reason?: string) =>
+          await (
+            await fetch(`${live.info.url}/api/runner/pause`, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ reason }),
+            })
+          ).json(),
+        runnerResume: async () =>
+          await (
+            await fetch(`${live.info.url}/api/runner/resume`, {
+              method: "POST",
+              headers,
+            })
+          ).json(),
+        runnerTick: async () =>
+          await (
+            await fetch(`${live.info.url}/api/runner/tick`, {
+              method: "POST",
+              headers,
+            })
+          ).json(),
+        listOutbox: async (status?: OutboxStatus) => {
+          const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+          return await (await fetch(`${live.info.url}/api/outbox${qs}`, { headers })).json();
+        },
         prune: async (olderThanDays: number, dryRun?: boolean, deleteArtifacts?: boolean) =>
           await (
             await fetch(`${live.info.url}/api/maintenance/prune`, {
@@ -260,12 +277,33 @@ async function getAdminClient(options: GlobalOptions) {
   const { broker, db } = openBroker(options);
   return {
     isDaemon: false,
+    daemonUrl: undefined as string | undefined,
+    adminToken: undefined as string | undefined,
     listApprovals: async () => broker.listPendingApprovals(),
     approve: async (id: string, note?: string, payload?: unknown) => broker.approve(id, note, payload),
     reject: async (id: string, note?: string) => broker.reject(id, note),
     listPolicies: async () => broker.listPolicies(),
     savePolicy: async (rule: unknown) => broker.savePolicy(rule as never),
     setPolicyEnabled: async (id: string, enabled: boolean) => broker.setPolicyEnabled(id, enabled),
+    listTasks: async () => broker.database.listAllTasks(),
+    createTask: async (body: { title: string; description?: string; assignedTo?: string; createdBy?: string }) =>
+      broker.createTask(body.createdBy ?? broker.config.roles[0]?.id ?? "architect", {
+        title: body.title,
+        ...(body.description !== undefined ? { description: body.description } : {}),
+        ...(body.assignedTo !== undefined ? { assignedTo: body.assignedTo } : {}),
+      }),
+    getQueue: async (roleId: string) => broker.getWorkQueue(roleId, { touchPresence: false }),
+    runnerStatus: async () => ({
+      enabled: false,
+      ...broker.getRunnerControl(),
+      pendingOutbox: broker.listOutbox("pending").length,
+      leasedOutbox: broker.listOutbox("leased").length,
+      failedOutbox: broker.listOutbox("failed").length,
+    }),
+    runnerPause: async (reason?: string) => broker.pauseRunner(reason),
+    runnerResume: async () => broker.resumeRunner(),
+    runnerTick: async () => new OutboxRunner(broker).tick(),
+    listOutbox: async (status?: OutboxStatus) => broker.listOutbox(status),
     prune: async (olderThanDays: number, dryRun?: boolean, deleteArtifacts?: boolean) =>
       broker.prune({ olderThanDays, dryRun, deleteArtifacts }),
     compact: async () =>
@@ -290,9 +328,10 @@ function openInBrowser(url: string): void {
 }
 
 async function getTui(options: GlobalOptions): Promise<{ tui: AgentCorpTui; close: () => void }> {
-  const live = await resolveDaemonInfo();
+  const paths = resolveProjectPaths(options);
+  const live = await resolveDaemonInfo(options);
   if (live) {
-    const creds = loadCredentials();
+    const creds = loadCredentials(paths.credentialsPath);
     return {
       tui: new AgentCorpTui({
         daemonUrl: live.info.url,
@@ -321,17 +360,26 @@ program
   .command("init")
   .description("Create starter org.toml and initialize credentials")
   .option("--force", "overwrite an existing org.toml")
-  .action((options: { force?: boolean }) => {
-    const target = resolve(program.opts<GlobalOptions>().config);
-    if (existsSync(target) && !options.force) {
-      throw new AgentCorpError("CONFIG_EXISTS", `${target} already exists; use --force to replace it`);
+  .option("--template <name>", "starter organization template (pair, trio, solo)", "pair")
+  .action((options: { force?: boolean; template?: string }) => {
+    const paths = resolveProjectPaths(program.opts<GlobalOptions>());
+    const templateKey = (options.template ?? "pair") as OrgTemplateName;
+    if (!Object.prototype.hasOwnProperty.call(ORG_TEMPLATES, templateKey)) {
+      throw new AgentCorpError(
+        "INVALID_TEMPLATE",
+        `Unknown template '${options.template}'. Available templates: ${Object.keys(ORG_TEMPLATES).join(", ")}`,
+      );
     }
-    writeFileSync(target, SAMPLE_ORG, "utf8");
-    const config = loadOrgConfig(target);
-    const creds = ensureCredentials(config);
+    if (existsSync(paths.configPath) && !options.force) {
+      throw new AgentCorpError("CONFIG_EXISTS", `${paths.configPath} already exists; use --force to replace it`);
+    }
+    writeFileSync(paths.configPath, ORG_TEMPLATES[templateKey], "utf8");
+    const config = loadOrgConfig(paths.configPath);
+    const creds = ensureCredentials(config, paths.credentialsPath);
     output({
-      created: target,
-      credentials: ".agentcorp/credentials.json",
+      created: paths.configPath,
+      template: templateKey,
+      credentials: paths.credentialsPath,
       roles: Object.keys(creds.roleTokens),
     });
   });
@@ -340,8 +388,87 @@ program
   .command("validate")
   .description("Validate org.toml and its role graph")
   .action(() => {
-    const config = loadOrgConfig(program.opts<GlobalOptions>().config);
+    const paths = resolveProjectPaths(program.opts<GlobalOptions>());
+    const config = loadOrgConfig(paths.configPath);
     output({ valid: true, company: config.company.name, roles: config.roles.map((role) => role.id) });
+  });
+
+program
+  .command("setup")
+  .description("Generate MCP host configuration and standing role instructions")
+  .requiredOption("--client <client>", "target MCP client (claude-desktop, claude-code, cursor, codex, antigravity, vscode, generic)")
+  .requiredOption("--role <id>", "role identity from org.toml")
+  .option("--write", "merge generated snippet into workspace config (.mcp.json, .cursor/mcp.json, .vscode/mcp.json)")
+  .option("--out <path>", "write/merge generated JSON config to a specific file path")
+  .option("--binary", "reference global 'agentcorp' command instead of 'node <dist/cli.js>'")
+  .option("--server-name <name>", "custom MCP server entry name")
+  .option("--json", "output structured JSON")
+  .action((options: {
+    client: string;
+    role: string;
+    write?: boolean;
+    out?: string;
+    binary?: boolean;
+    serverName?: string;
+    json?: boolean;
+  }) => {
+    const validClients = new Set([
+      "claude-desktop",
+      "claude-code",
+      "cursor",
+      "codex",
+      "antigravity",
+      "vscode",
+      "generic",
+    ]);
+    if (!validClients.has(options.client)) {
+      throw new AgentCorpError(
+        "INVALID_CLIENT",
+        `Unknown client '${options.client}'. Supported: ${[...validClients].join(", ")}`,
+      );
+    }
+    const paths = resolveProjectPaths(program.opts<GlobalOptions>());
+    const config = loadOrgConfig(paths.configPath);
+    const setup = generateClientSetup({
+      config,
+      configPath: paths.configPath,
+      client: options.client as SetupClientKind,
+      role: options.role,
+      useBinary: options.binary,
+      serverName: options.serverName,
+    });
+
+    if (options.write || options.out) {
+      const target = options.out
+        ? resolve(options.out)
+        : setup.workspaceRelativePath
+          ? resolve(dirname(paths.configPath), setup.workspaceRelativePath)
+          : undefined;
+      if (!target) {
+        throw new AgentCorpError(
+          "UNSUPPORTED_WRITE",
+          `Client '${options.client}' uses a global config (${setup.targetFileHint}). Pass --out <path> or copy the snippet manually.`,
+        );
+      }
+      setup.writtenPath = writeWorkspaceMcpConfig(setup, target);
+    }
+
+    if (options.json) {
+      output(setup);
+      return;
+    }
+
+    console.log(`\nClient:      ${setup.client}`);
+    console.log(`Role:        ${setup.role}`);
+    console.log(`Config Hint: ${setup.targetFileHint}`);
+    if (setup.writtenPath) {
+      console.log(`Written To:  ${setup.writtenPath}`);
+    }
+    console.log(`\n--- MCP Configuration (${setup.format.toUpperCase()}) ---`);
+    console.log(setup.snippet);
+    console.log(`\n--- Standing Role Instructions ---`);
+    console.log(setup.standingInstructions);
+    console.log("");
   });
 
 program
@@ -351,16 +478,19 @@ program
   .option("--host <string>", "Host address to bind to", "127.0.0.1")
   .option("--daemon", "Run detached in the background")
   .option("--daemon-file <path>", "path to daemon.json control file")
-  .action(async (options: { port: string; host: string; daemon?: boolean; daemonFile?: string }) => {
+  .option("--with-runner", "Enable automatic background wake runner for configured roles")
+  .action(async (options: { port: string; host: string; daemon?: boolean; daemonFile?: string; withRunner?: boolean }) => {
     const gOpts = program.opts<GlobalOptions>();
+    const paths = resolveProjectPaths(gOpts);
+    const targetDaemonFile = options.daemonFile ? resolve(options.daemonFile) : paths.daemonFilePath;
     if (options.daemon) {
-      const targetUrl = `http://${options.host}:${options.port}`;
-      const live = await resolveDaemonInfo(targetUrl);
+      const targetUrl = options.port !== "0" ? `http://${options.host}:${options.port}` : undefined;
+      const live = await resolveDaemonInfo(gOpts, targetUrl, targetDaemonFile);
       if (live) {
         output({ startedInBackground: false, alreadyRunning: true, ...live.info });
         return;
       }
-      const recorded = readDaemonInfo(options.daemonFile);
+      const recorded = readDaemonInfo(targetDaemonFile);
       if (recorded && (await isDaemonHealthy(recorded.url))) {
         output({
           startedInBackground: false,
@@ -379,15 +509,16 @@ program
         "--host",
         options.host,
         "--config",
-        resolve(gOpts.config),
+        paths.configPath,
         "--db",
-        resolve(gOpts.db),
+        paths.dbPath,
+        "--daemon-file",
+        targetDaemonFile,
+        "--credentials",
+        paths.credentialsPath,
       ];
-      if (options.daemonFile) {
-        args.push("--daemon-file", resolve(options.daemonFile));
-      }
-      if (gOpts.credentials) {
-        args.push("--credentials", resolve(gOpts.credentials));
+      if (options.withRunner) {
+        args.push("--with-runner");
       }
       const child = spawn(process.execPath, args, {
         detached: true,
@@ -399,7 +530,7 @@ program
       const deadline = Date.now() + 6000;
       while (Date.now() < deadline) {
         await new Promise((resolvePromise) => setTimeout(resolvePromise, 150));
-        const spawnedLive = await resolveDaemonInfo(targetUrl);
+        const spawnedLive = await resolveDaemonInfo(gOpts, targetUrl, targetDaemonFile);
         if (spawnedLive) {
           output({ startedInBackground: true, ...spawnedLive.info });
           return;
@@ -413,15 +544,12 @@ program
     }
 
     const { broker } = openBroker(gOpts);
-    const credPath = gOpts.credentials ?? resolveDefaultPath({ configPath: gOpts.config, dbPath: gOpts.db }, "credentials.json");
-    const creds = ensureCredentials(broker.config, credPath);
-    const targetDaemonFile = options.daemonFile
-      ? resolve(options.daemonFile)
-      : resolveDefaultPath({ configPath: gOpts.config, dbPath: gOpts.db }, "daemon.json");
+    const creds = ensureCredentials(broker.config, paths.credentialsPath);
     const server = new AgentCorpServer(broker, creds, {
       port: parseInt(options.port, 10),
       host: options.host,
       daemonFilePath: targetDaemonFile,
+      enableRunner: Boolean(options.withRunner),
     });
 
     const daemonLogDir = dirname(targetDaemonFile);
@@ -463,9 +591,11 @@ program
   .command("stop")
   .description("Stop the running central local broker daemon")
   .action(async () => {
-    const live = await resolveDaemonInfo();
+    const gOpts = program.opts<GlobalOptions>();
+    const paths = resolveProjectPaths(gOpts);
+    const live = await resolveDaemonInfo(gOpts);
     if (!live) {
-      const info = readDaemonInfo();
+      const info = readDaemonInfo(paths.daemonFilePath);
       const healthyLegacyDaemon = info ? await isDaemonHealthy(info.url) : false;
       output({
         stopped: false,
@@ -488,9 +618,11 @@ program
   .command("status")
   .description("Check daemon status and health")
   .action(async () => {
-    const live = await resolveDaemonInfo();
+    const gOpts = program.opts<GlobalOptions>();
+    const paths = resolveProjectPaths(gOpts);
+    const live = await resolveDaemonInfo(gOpts);
     if (!live) {
-      const info = readDaemonInfo();
+      const info = readDaemonInfo(paths.daemonFilePath);
       const healthyLegacyDaemon = info ? await isDaemonHealthy(info.url) : false;
       output({
         status: healthyLegacyDaemon ? "running" : "stopped",
@@ -511,10 +643,12 @@ program
   .command("doctor")
   .description("Perform comprehensive self-healing and observability diagnostics")
   .action(async () => {
-    const gOpts = program.opts<GlobalOptions>();
+    const paths = resolveProjectPaths(program.opts<GlobalOptions>());
     const report = await runDoctor({
-      configPath: gOpts.config,
-      dbPath: gOpts.db,
+      configPath: paths.configPath,
+      dbPath: paths.dbPath,
+      credentialsPath: paths.credentialsPath,
+      daemonFilePath: paths.daemonFilePath,
     });
     output(report);
   });
@@ -527,11 +661,13 @@ program
   .option("--daemon-url <url>", "explicit daemon URL to connect to")
   .action(async (options: { role: string; spawn?: boolean; daemonUrl?: string }) => {
     const gOpts = program.opts<GlobalOptions>();
+    const paths = resolveProjectPaths(gOpts);
     await runStdioAdapter({
       role: options.role,
-      configPath: gOpts.config,
-      dbPath: gOpts.db,
-      credentialsPath: gOpts.credentials,
+      configPath: paths.configPath,
+      dbPath: paths.dbPath,
+      credentialsPath: paths.credentialsPath,
+      daemonFilePath: paths.daemonFilePath,
       noSpawn: options.spawn === false,
       daemonUrl: options.daemonUrl,
     });
@@ -544,13 +680,18 @@ program
   .option("--web", "Alias for --browser")
   .action(async (options: { browser?: boolean; web?: boolean }) => {
     const gOpts = program.opts<GlobalOptions>();
+    const paths = resolveProjectPaths(gOpts);
     if (options.browser || options.web) {
+      const config = loadOrgConfig(paths.configPath);
+      const creds = ensureCredentials(config, paths.credentialsPath);
       const daemon = await ensureDaemonRunning({
-        configPath: gOpts.config,
-        dbPath: gOpts.db,
+        configPath: paths.configPath,
+        dbPath: paths.dbPath,
+        credentialsPath: paths.credentialsPath,
+        daemonFilePath: paths.daemonFilePath,
       });
-      const consoleUrl = `${daemon.url}/console`;
-      console.log(`\nOpening Web Dashboard at: ${consoleUrl}\n`);
+      const consoleUrl = `${daemon.url}/console#token=${encodeURIComponent(creds.adminToken)}`;
+      console.log(`\nOpening Web Dashboard at: ${daemon.url}/console\n`);
       openInBrowser(consoleUrl);
       return;
     }
@@ -755,6 +896,223 @@ program
     const admin = await getAdminClient(program.opts<GlobalOptions>());
     try {
       output(await admin.compact());
+    } finally {
+      admin.close();
+    }
+  });
+
+program
+  .command("queue")
+  .description("Inspect a role's prioritized work queue without altering presence")
+  .argument("<role-id>", "role ID to inspect")
+  .action(async (roleId: string) => {
+    const admin = await getAdminClient(program.opts<GlobalOptions>());
+    try {
+      output(await admin.getQueue(roleId));
+    } finally {
+      admin.close();
+    }
+  });
+
+const tasksCmd = program.command("tasks").description("Inspect and manage coordinated tasks");
+
+tasksCmd
+  .command("list")
+  .description("List all tasks")
+  .action(async () => {
+    const admin = await getAdminClient(program.opts<GlobalOptions>());
+    try {
+      output(await admin.listTasks());
+    } finally {
+      admin.close();
+    }
+  });
+
+tasksCmd
+  .command("create")
+  .description("Create a task as an operator/initiator role")
+  .requiredOption("--title <text>", "task title")
+  .option("--description <text>", "task description")
+  .option("--assigned-to <role>", "intended assignee role")
+  .option("--by <role>", "creating role (defaults to first role in org.toml)")
+  .action(async (options: { title: string; description?: string; assignedTo?: string; by?: string }) => {
+    const admin = await getAdminClient(program.opts<GlobalOptions>());
+    try {
+      output(await admin.createTask({
+        title: options.title,
+        ...(options.description !== undefined ? { description: options.description } : {}),
+        ...(options.assignedTo !== undefined ? { assignedTo: options.assignedTo } : {}),
+        ...(options.by !== undefined ? { createdBy: options.by } : {}),
+      }));
+    } finally {
+      admin.close();
+    }
+  });
+
+tasksCmd
+  .command("thread")
+  .description("Print all messages in a task thread")
+  .argument("<task-id>", "task ID")
+  .action((taskId: string) => {
+    const { broker, db } = openBroker(program.opts<GlobalOptions>());
+    try {
+      const task = broker.database.getTask(taskId);
+      if (!task) {
+        throw new AgentCorpError("TASK_NOT_FOUND", `Task not found: ${taskId}`);
+      }
+      const messages = broker.database.listAllMessages().filter((m) => m.taskId === taskId);
+      output({ task, messages });
+    } finally {
+      db.close();
+    }
+  });
+
+program
+  .command("card")
+  .description("Export A2A-compatible Agent Card JSON for this organization")
+  .option("--url <base-url>", "override advertised base URL")
+  .action(async (options: { url?: string }) => {
+    const gOpts = program.opts<GlobalOptions>();
+    const paths = resolveProjectPaths(gOpts);
+    const live = await resolveDaemonInfo(gOpts);
+    const config = loadOrgConfig(paths.configPath);
+    const baseUrl = options.url ?? live?.info.url ?? "http://127.0.0.1:0";
+    output(buildAgentCard(config, baseUrl));
+  });
+
+program
+  .command("watch")
+  .description("Stream live broker domain events over SSE in the terminal")
+  .option("--json", "emit raw JSON lines")
+  .action(async (options: { json?: boolean }) => {
+    const gOpts = program.opts<GlobalOptions>();
+    const paths = resolveProjectPaths(gOpts);
+    const daemon = await ensureDaemonRunning({
+      configPath: paths.configPath,
+      dbPath: paths.dbPath,
+      credentialsPath: paths.credentialsPath,
+      daemonFilePath: paths.daemonFilePath,
+    });
+    const creds = loadCredentials(paths.credentialsPath);
+    if (!creds?.adminToken) {
+      throw new AgentCorpError("INVALID_CREDENTIALS", "Admin token not found in credentials.json");
+    }
+
+    const controller = new AbortController();
+    const stopWatch = () => controller.abort();
+    process.once("SIGINT", stopWatch);
+    process.once("SIGTERM", stopWatch);
+
+    if (!options.json) {
+      console.error(`Watching live AgentCorp events at ${daemon.url}/api/events (Ctrl+C to stop)...`);
+    }
+
+    const res = await fetch(`${daemon.url}/api/events`, {
+      headers: { Authorization: `Bearer ${creds.adminToken}` },
+      signal: controller.signal,
+    }).catch((err: unknown) => {
+      if (controller.signal.aborted) return null;
+      throw err;
+    });
+    if (!res) return;
+    if (!res.ok || !res.body) {
+      throw new AgentCorpError("WATCH_FAILED", `Failed to connect to SSE stream: HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split("\n\n");
+        buffer = blocks.pop() ?? "";
+        for (const block of blocks) {
+          if (!block.trim()) continue;
+          let dataLine = "";
+          for (const line of block.split("\n")) {
+            if (line.startsWith("data:")) dataLine = line.slice(5).trim();
+          }
+          if (!dataLine) continue;
+          if (options.json) {
+            process.stdout.write(`${dataLine}\n`);
+          } else {
+            try {
+              const evt = JSON.parse(dataLine) as { type: string; timestamp?: string; data?: unknown };
+              const ts = evt.timestamp ?? new Date().toISOString();
+              process.stdout.write(`[${ts}] ${evt.type} ${evt.data ? JSON.stringify(evt.data) : ""}\n`);
+            } catch {
+              process.stdout.write(`${dataLine}\n`);
+            }
+          }
+        }
+      }
+    } catch {
+      // Clean exit on abort
+    }
+  });
+
+const runnerCmd = program.command("runner").description("Inspect and control wake outbox & runner adapters");
+
+runnerCmd
+  .command("status")
+  .description("Show outbox runner control state and queue counts")
+  .action(async () => {
+    const admin = await getAdminClient(program.opts<GlobalOptions>());
+    try {
+      output(await admin.runnerStatus());
+    } finally {
+      admin.close();
+    }
+  });
+
+runnerCmd
+  .command("pause")
+  .description("Pause all automatic wake dispatches (global kill switch)")
+  .option("--reason <text>", "reason for pausing")
+  .action(async (options: { reason?: string }) => {
+    const admin = await getAdminClient(program.opts<GlobalOptions>());
+    try {
+      output(await admin.runnerPause(options.reason));
+    } finally {
+      admin.close();
+    }
+  });
+
+runnerCmd
+  .command("resume")
+  .description("Resume automatic wake dispatches")
+  .action(async () => {
+    const admin = await getAdminClient(program.opts<GlobalOptions>());
+    try {
+      output(await admin.runnerResume());
+    } finally {
+      admin.close();
+    }
+  });
+
+runnerCmd
+  .command("tick")
+  .description("Run one immediate outbox dispatch pass")
+  .action(async () => {
+    const admin = await getAdminClient(program.opts<GlobalOptions>());
+    try {
+      output(await admin.runnerTick());
+    } finally {
+      admin.close();
+    }
+  });
+
+runnerCmd
+  .command("outbox")
+  .description("List outbox dispatch records")
+  .option("--status <status>", "filter by status (pending, leased, completed, failed, cancelled)")
+  .action(async (options: { status?: string }) => {
+    const admin = await getAdminClient(program.opts<GlobalOptions>());
+    try {
+      output(await admin.listOutbox(options.status as OutboxStatus | undefined));
     } finally {
       admin.close();
     }

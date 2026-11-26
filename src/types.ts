@@ -44,6 +44,24 @@ export type PolicyAction = z.infer<typeof PolicyActionSchema>;
 export const PolicySubjectSchema = z.enum(["message", "task"]);
 export type PolicySubject = z.infer<typeof PolicySubjectSchema>;
 
+export const WakeEventSchema = z.enum([
+  "proposal_approved",
+  "message_delivered",
+  "task_assigned",
+  "task_status_changed",
+]);
+export type WakeEvent = z.infer<typeof WakeEventSchema>;
+
+export const WakeConfigSchema = z.object({
+  mode: z.enum(["manual", "webhook", "command"]).default("manual"),
+  url: z.string().url().optional(),
+  command: z.array(z.string().min(1)).optional(),
+  timeout_ms: z.number().int().positive().max(60000).default(5000),
+  events: z.array(WakeEventSchema).default(["proposal_approved", "task_assigned"]),
+  headers: z.record(z.string(), z.string()).optional(),
+});
+export type WakeConfig = z.infer<typeof WakeConfigSchema>;
+
 export const RoleSchema = z.object({
   id: z.string().min(1).regex(/^[a-z][a-z0-9_-]*$/),
   display_name: z.string().min(1).optional(),
@@ -52,8 +70,36 @@ export const RoleSchema = z.object({
   capabilities: z.array(z.string().min(1)).default([]),
   allowed_peers: z.array(z.string().min(1)).default([]),
   artifact_visibility: z.union([z.literal("all"), z.array(z.string().min(1))]),
+  wake: WakeConfigSchema.optional(),
 });
 export type RoleDefinition = z.infer<typeof RoleSchema>;
+
+export type OutboxStatus = "pending" | "leased" | "completed" | "failed" | "cancelled";
+
+export interface OutboxRecord {
+  outboxId: string;
+  eventType: WakeEvent;
+  targetRole: string;
+  taskId: string | null;
+  messageId: string | null;
+  payload: unknown;
+  status: OutboxStatus;
+  attempts: number;
+  maxAttempts: number;
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  idempotencyKey: string;
+  lastError: string | null;
+  nextAttemptAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RunnerControlState {
+  paused: boolean;
+  reason: string | null;
+  updatedAt: string;
+}
 
 export const InitialPolicySchema = z.object({
   id: z.string().min(1).optional(),

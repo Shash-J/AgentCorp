@@ -150,6 +150,7 @@
               <h1 class="pane-title">Tasks & Message Threads</h1>
               <p class="pane-subtitle">Live status and message conversation history between agents.</p>
             </div>
+            <button class="btn btn-primary btn-sm" id="create-task-btn">+ New Task</button>
           </div>
 
           <div class="tasks-layout">
@@ -297,6 +298,159 @@
       <div class="modal-footer">
         <button class="btn btn-secondary" id="auth-cancel-btn">Cancel</button>
         <button class="btn btn-primary" id="auth-save-btn">Save Token</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Policy Rule Modal -->
+  <div class="modal-backdrop" id="policy-modal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 class="modal-title">Create or Update Policy Rule</h2>
+        <button class="modal-close" id="policy-modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div>
+            <label for="policy-id-input">Rule ID:</label>
+            <input type="text" id="policy-id-input" class="form-input" placeholder="e.g. allow-read-only-reviews" />
+          </div>
+          <div>
+            <label for="policy-priority-input">Priority:</label>
+            <input type="number" id="policy-priority-input" class="form-input" value="100" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div>
+            <label for="policy-subject-select">Subject:</label>
+            <select id="policy-subject-select" class="form-input form-select">
+              <option value="message">message</option>
+              <option value="task">task</option>
+            </select>
+          </div>
+          <div>
+            <label for="policy-action-select">Action:</label>
+            <select id="policy-action-select" class="form-input form-select">
+              <option value="auto_approve">auto_approve</option>
+              <option value="require_human">require_human</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div>
+            <label for="policy-from-role-input">From Role (optional):</label>
+            <input type="text" id="policy-from-role-input" class="form-input" placeholder="any" />
+          </div>
+          <div>
+            <label for="policy-to-role-input">To Role (optional):</label>
+            <input type="text" id="policy-to-role-input" class="form-input" placeholder="any" />
+          </div>
+        </div>
+        <div id="policy-message-fields">
+          <label for="policy-message-type-select">Message Type (optional):</label>
+          <select id="policy-message-type-select" class="form-input form-select">
+            <option value="">Any type</option>
+            <option value="proposal">proposal</option>
+            <option value="question">question</option>
+            <option value="answer">answer</option>
+            <option value="report">report</option>
+            <option value="review">review</option>
+            <option value="verdict">verdict</option>
+            <option value="status_update">status_update</option>
+          </select>
+        </div>
+        <div id="policy-task-fields" style="display: none;">
+          <div class="form-row">
+            <div>
+              <label for="policy-from-status-select">From Status (optional):</label>
+              <select id="policy-from-status-select" class="form-input form-select">
+                <option value="">Any</option>
+                <option value="proposed">proposed</option>
+                <option value="assigned">assigned</option>
+                <option value="in_progress">in_progress</option>
+                <option value="blocked">blocked</option>
+                <option value="awaiting_review">awaiting_review</option>
+              </select>
+            </div>
+            <div>
+              <label for="policy-to-status-select">To Status (optional):</label>
+              <select id="policy-to-status-select" class="form-input form-select">
+                <option value="">Any</option>
+                <option value="assigned">assigned</option>
+                <option value="in_progress">in_progress</option>
+                <option value="blocked">blocked</option>
+                <option value="awaiting_review">awaiting_review</option>
+                <option value="completed">completed</option>
+                <option value="failed">failed</option>
+                <option value="cancelled">cancelled</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div>
+          <label for="policy-risk-tags-input">Risk Tags (comma-separated, optional):</label>
+          <input type="text" id="policy-risk-tags-input" class="form-input" placeholder="e.g. read_only" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="policy-cancel-btn">Cancel</button>
+        <button class="btn btn-primary" id="policy-save-btn">Save Rule</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Task Modal -->
+  <div class="modal-backdrop" id="task-modal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 class="modal-title">Create Coordinated Task</h2>
+        <button class="modal-close" id="task-modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div>
+          <label for="task-title-input">Title:</label>
+          <input type="text" id="task-title-input" class="form-input" placeholder="e.g. Implement integration tests" />
+        </div>
+        <div>
+          <label for="task-description-input">Description (optional):</label>
+          <textarea id="task-description-input" class="form-textarea" placeholder="Acceptance criteria and scope..."></textarea>
+        </div>
+        <div class="form-row">
+          <div>
+            <label for="task-created-by-select">Initiator Role:</label>
+            <select id="task-created-by-select" class="form-input form-select"></select>
+          </div>
+          <div>
+            <label for="task-assigned-to-select">Intended Assignee (optional):</label>
+            <select id="task-assigned-to-select" class="form-input form-select"></select>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="task-cancel-btn">Cancel</button>
+        <button class="btn btn-primary" id="task-save-btn">Create Task</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Artifact Viewer Modal -->
+  <div class="modal-backdrop" id="artifact-modal" style="display: none;">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="artifact-modal-title">Artifact</h2>
+          <p class="modal-subtitle" id="artifact-modal-subtitle"></p>
+        </div>
+        <button class="modal-close" id="artifact-modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="artifact-meta-grid" id="artifact-modal-meta"></div>
+        <pre class="artifact-viewer-code" id="artifact-modal-content"></pre>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="artifact-copy-btn">Copy Content</button>
+        <button class="btn btn-secondary" id="artifact-download-btn">Download</button>
+        <button class="btn btn-primary" id="artifact-done-btn">Close</button>
       </div>
     </div>
   </div>

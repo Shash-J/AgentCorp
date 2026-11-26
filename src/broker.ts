@@ -14,6 +14,8 @@ import {
   type MessageRecord,
   type MessageType,
   type OrgConfig,
+  type OutboxRecord,
+  type OutboxStatus,
   type PaginatedResult,
   type PaginationOptions,
   type PendingApproval,
@@ -23,8 +25,10 @@ import {
   type RoleDefinition,
   type RolePresence,
   type RoleWorkQueue,
+  type RunnerControlState,
   type TaskRecord,
   type TaskStatus,
+  type WakeEvent,
 } from "./types.js";
 
 export type BrokerEventType =
@@ -38,7 +42,9 @@ export type BrokerEventType =
   | "policy_toggled"
   | "artifact_created"
   | "role_registered"
-  | "history_pruned";
+  | "history_pruned"
+  | "outbox_enqueued"
+  | "runner_control_changed";
 
 export interface BrokerDomainEvent {
   type: BrokerEventType;
@@ -336,6 +342,7 @@ export class AgentCorpBroker extends EventEmitter {
 
       let approvalId: string | undefined;
       let assignedTask: TaskRecord | undefined;
+      const outboxEnqueued: OutboxRecord[] = [];
       this.database.transaction(() => {
         this.database.insertMessage(message);
         this.database.insertMessageEvent({
@@ -370,6 +377,29 @@ export class AgentCorpBroker extends EventEmitter {
           });
         } else {
           assignedTask = this.assignTaskForApprovedProposal(message, timestamp);
+          const msgEvt: WakeEvent = message.type === "proposal" ? "proposal_approved" : "message_delivered";
+          const enqMsg = this.maybeEnqueueWake(
+            msgEvt,
+            message.toRole,
+            message.taskId,
+            message.messageId,
+            { fromRole: message.fromRole, messageType: message.type },
+            `${msgEvt}:${message.messageId}`,
+            timestamp,
+          );
+          if (enqMsg) outboxEnqueued.push(enqMsg);
+          if (assignedTask && assignedTask.assignedTo) {
+            const enqTask = this.maybeEnqueueWake(
+              "task_assigned",
+              assignedTask.assignedTo,
+              assignedTask.taskId,
+              message.messageId,
+              { title: assignedTask.title, status: assignedTask.status },
+              `task_assigned:${assignedTask.taskId}:${assignedTask.assignedTo}`,
+              timestamp,
+            );
+            if (enqTask) outboxEnqueued.push(enqTask);
+          }
         }
       });
 
@@ -389,6 +419,9 @@ export class AgentCorpBroker extends EventEmitter {
           requestedBy: callerRole,
         });
       }
+      for (const item of outboxEnqueued) {
+        this.emitDomainEvent("outbox_enqueued", item);
+      }
 
       return message;
     });
@@ -404,10 +437,19 @@ export class AgentCorpBroker extends EventEmitter {
     return this.database.listInbox(callerRole, options);
   }
 
-  getWorkQueue(callerRole: string): RoleWorkQueue {
-    this.touchPresence(callerRole);
-    const unreadMessages = this.getInbox(callerRole);
-    const activeTasks = this.listTasks(callerRole).filter((task) =>
+  getWorkQueue(callerRole: string, options?: { touchPresence?: boolean }): RoleWorkQueue {
+    const shouldTouch = options?.touchPresence !== false;
+    if (shouldTouch) {
+      this.touchPresence(callerRole);
+    } else {
+      this.role(callerRole);
+    }
+    const unreadMessages = shouldTouch
+      ? this.getInbox(callerRole)
+      : this.database.listInbox(callerRole);
+    const activeTasks = (shouldTouch
+      ? this.listTasks(callerRole)
+      : this.database.listTasksForRole(callerRole)).filter((task) =>
       !["completed", "failed", "cancelled"].includes(task.status));
     const nextActions: RoleWorkQueue["nextActions"] = [];
     const handoffTaskIds = new Set<string>();
@@ -851,6 +893,7 @@ export class AgentCorpBroker extends EventEmitter {
 
     let assignedTask: TaskRecord | undefined;
     let transitionedTask: TaskRecord | undefined;
+    const outboxEnqueued: OutboxRecord[] = [];
     this.database.transaction(() => {
       if (approval.subject === "message") {
         const message = this.database.getMessage(approval.subjectId);
@@ -869,6 +912,29 @@ export class AgentCorpBroker extends EventEmitter {
           note: note ?? null, createdAt: timestamp,
         });
         assignedTask = this.assignTaskForApprovedProposal(message, timestamp);
+        const msgEvt: WakeEvent = message.type === "proposal" ? "proposal_approved" : "message_delivered";
+        const enqMsg = this.maybeEnqueueWake(
+          msgEvt,
+          message.toRole,
+          message.taskId,
+          message.messageId,
+          { fromRole: message.fromRole, messageType: message.type, approvalId },
+          `${msgEvt}:${message.messageId}`,
+          timestamp,
+        );
+        if (enqMsg) outboxEnqueued.push(enqMsg);
+        if (assignedTask && assignedTask.assignedTo) {
+          const enqTask = this.maybeEnqueueWake(
+            "task_assigned",
+            assignedTask.assignedTo,
+            assignedTask.taskId,
+            message.messageId,
+            { title: assignedTask.title, status: assignedTask.status, approvalId },
+            `task_assigned:${assignedTask.taskId}:${assignedTask.assignedTo}`,
+            timestamp,
+          );
+          if (enqTask) outboxEnqueued.push(enqTask);
+        }
       } else {
         invariant(editedPayload === undefined, "INVALID_APPROVAL_EDIT", "Task transitions cannot edit message payloads");
         const transition = this.database.getTransition(approval.subjectId);
@@ -883,6 +949,23 @@ export class AgentCorpBroker extends EventEmitter {
         this.database.updateTaskStatus(task.taskId, String(transition.to_status), timestamp);
         this.database.resolveTransition(approval.subjectId, "approved", timestamp);
         transitionedTask = this.database.getTask(task.taskId);
+        if (transitionedTask) {
+          const notifyRole = transitionedTask.createdBy !== String(transition.requested_by)
+            ? transitionedTask.createdBy
+            : transitionedTask.assignedTo;
+          if (notifyRole) {
+            const enqTrans = this.maybeEnqueueWake(
+              "task_status_changed",
+              notifyRole,
+              transitionedTask.taskId,
+              null,
+              { fromStatus: transition.from_status, toStatus: transitionedTask.status, approvalId },
+              `task_status_changed:${approval.subjectId}`,
+              timestamp,
+            );
+            if (enqTrans) outboxEnqueued.push(enqTrans);
+          }
+        }
       }
       this.database.resolveApproval(approvalId, "approved", timestamp, note ?? null, editedPayload);
     });
@@ -904,6 +987,9 @@ export class AgentCorpBroker extends EventEmitter {
         status: transitionedTask?.status,
         task: transitionedTask,
       });
+    }
+    for (const item of outboxEnqueued) {
+      this.emitDomainEvent("outbox_enqueued", item);
     }
 
     return this.database.getApproval(approvalId)!;
@@ -1028,6 +1114,64 @@ export class AgentCorpBroker extends EventEmitter {
     vacuumed: boolean;
   } {
     return this.database.checkpointAndCompact();
+  }
+
+  listOutbox(status?: OutboxStatus, limit = 100): OutboxRecord[] {
+    return this.database.listOutboxItems(status, limit);
+  }
+
+  cancelOutboxItem(outboxId: string): OutboxRecord | undefined {
+    return this.database.cancelOutboxItem(outboxId, this.timestamp());
+  }
+
+  getRunnerControl(): RunnerControlState {
+    return this.database.getRunnerControl();
+  }
+
+  pauseRunner(reason = "Paused by human operator"): RunnerControlState {
+    const state = this.database.setRunnerPaused(true, reason, this.timestamp());
+    this.emitDomainEvent("runner_control_changed", state);
+    return state;
+  }
+
+  resumeRunner(): RunnerControlState {
+    const state = this.database.setRunnerPaused(false, null, this.timestamp());
+    this.emitDomainEvent("runner_control_changed", state);
+    return state;
+  }
+
+  private maybeEnqueueWake(
+    eventType: WakeEvent,
+    targetRole: string,
+    taskId: string | null,
+    messageId: string | null,
+    payload: unknown,
+    idempotencyKey: string,
+    timestamp: string,
+  ): OutboxRecord | undefined {
+    const role = this.roles.get(targetRole);
+    if (!role?.wake || role.wake.mode === "manual") return undefined;
+    if (!role.wake.events.includes(eventType)) return undefined;
+    const item: OutboxRecord = {
+      outboxId: this.id("out"),
+      eventType,
+      targetRole,
+      taskId,
+      messageId,
+      payload,
+      status: "pending",
+      attempts: 0,
+      maxAttempts: 5,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      idempotencyKey,
+      lastError: null,
+      nextAttemptAt: timestamp,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    const inserted = this.database.insertOutboxItem(item);
+    return inserted ? item : undefined;
   }
 
   private canSeeArtifact(artifact: ArtifactRecord, roleId: string): boolean {

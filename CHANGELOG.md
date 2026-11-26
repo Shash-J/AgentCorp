@@ -7,6 +7,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Developer Onboarding, CLI & Web Console
+- **Client Setup Generator (`agentcorp setup`)**: Generates exact MCP configuration snippets and tailored standing instructions for `claude-desktop`, `claude-code`, `cursor`, `codex`, `antigravity`, `vscode`, and `generic`, with safe `--write` merging for workspace JSON configs, plus `agentcorp init --template <pair|trio|solo>`.
+- **Consistent Project Path Resolution**: `--config` and `--db` now consistently derive `.agentcorp/daemon.json`, `.agentcorp/credentials.json`, `.agentcorp/daemon.log`, and `.agentcorp/crash.log` across `init`, `status`, `stop`, `doctor`, `console`, `review`, `approvals`, `policies`, `prune`, and `compact`.
+- **Operator CLI Commands**: Added `agentcorp queue <role>`, `agentcorp tasks list|create|thread`, `agentcorp watch` (live SSE terminal stream), and `agentcorp card`.
+- **Web Console Enhancements**: `agentcorp console --browser` passes `#token=` fragment authentication (cleared via `history.replaceState`), wired `+ New Rule` policy creator modal, added `+ New Task` creator modal, replaced `alert()` with an Artifact Viewer & Download modal, refreshed header presence pills via SSE, and expanded search filtering across all tabs.
+
+### Interoperability & Autonomous Wake Foundation
+- **MCP Resources & Prompts**: Added `agentcorp://role/self` and `agentcorp://work-queue` resources plus `work-loop` and `handoff-report` prompts on `McpServer` and forwarded them through `stdio-adapter`.
+- **A2A Agent Card & Artifact Streaming**: Added `GET /.well-known/agent-card.json`, `GET /api/agent-card`, `POST /api/tasks`, `GET /api/queue/:role`, and `GET /api/artifacts/:id/content`.
+- **Transactional Dispatch Outbox & Wake Runner**: Added Schema Migration v8 (`dispatch_outbox`, `runner_controls`), atomic outbox enqueue on approved/delivered work for roles configuring `[roles.wake]`, `OutboxRunner` with lease claiming, bounded exponential backoff, circuit breaker, `WebhookWakeAdapter`, `CommandWakeAdapter`, global pause/resume kill switch, and `agentcorp runner` CLI/REST controls.
+
 ## [0.1.0-alpha.1] — 2026-09-06
 
 Initial public developer preview release of AgentCorp: a local-first coordination broker for teams of AI agents.

@@ -339,8 +339,9 @@ export async function runDoctor(options: {
   }
 
   // 5. Check Logs and Crash History
-  const daemonLogPath = resolve(".agentcorp/daemon.log");
-  const crashLogPath = resolve(".agentcorp/crash.log");
+  const runtimeDir = dirname(daemonFilePath);
+  const daemonLogPath = resolve(runtimeDir, "daemon.log");
+  const crashLogPath = resolve(runtimeDir, "crash.log");
 
   if (existsSync(crashLogPath)) {
     try {

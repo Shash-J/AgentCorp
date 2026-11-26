@@ -48,4 +48,24 @@ export {
 export type { DoctorCheck, DoctorReport, LogRotationOptions } from "./diagnostics.js";
 export { AgentCorpTui } from "./tui.js";
 export type { TuiOptions } from "./tui.js";
+export {
+  CommandWakeAdapter,
+  OutboxRunner,
+  WebhookWakeAdapter,
+} from "./runner.js";
+export type { OutboxRunnerOptions, RunnerTickResult, WakeAdapter } from "./runner.js";
+export {
+  ORG_TEMPLATES,
+  buildAgentCard,
+  buildStandingInstructions,
+  generateClientSetup,
+  writeWorkspaceMcpConfig,
+} from "./setup.js";
+export type {
+  AgentCard,
+  ClientSetupOptions,
+  ClientSetupOutput,
+  OrgTemplateName,
+  SetupClientKind,
+} from "./setup.js";
 export * from "./types.js";

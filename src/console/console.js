@@ -11,7 +11,9 @@
   let currentMessages = [];
   let currentArtifacts = [];
   let currentPolicies = [];
+  let configuredRoles = [];
   let pendingActionApprovalId = null;
+  let activeArtifactDetail = null;
 
   // Initialize
   document.addEventListener("DOMContentLoaded", () => {
@@ -25,8 +27,11 @@
   });
 
   function initAuth() {
-    const params = new URLSearchParams(window.location.search);
-    const urlToken = params.get("token");
+    const hashParams = new URLSearchParams(
+      window.location.hash.startsWith("#") ? window.location.hash.slice(1) : "",
+    );
+    const searchParams = new URLSearchParams(window.location.search);
+    const urlToken = hashParams.get("token") || searchParams.get("token");
     if (urlToken) {
       adminToken = urlToken;
       try {
@@ -140,6 +145,7 @@
 
   function handleBrokerEvent(event) {
     showToast(`Update: ${event.type.replace(/_/g, " ")}`);
+    loadHealth();
     loadApprovals();
     if (activeTab === "tasks") loadTasks();
     if (activeTab === "inboxes") loadMessages();
@@ -189,7 +195,8 @@
       if (res.ok) {
         const data = await res.json();
         document.getElementById("company-name").textContent = data.company || "AgentCorp";
-        setupRoleInboxPills(data.roles || [], data.presence || []);
+        configuredRoles = data.roles || [];
+        setupRoleInboxPills(configuredRoles, data.presence || []);
         renderHeaderPresence(data.presence || []);
       }
     } catch {}
@@ -570,11 +577,26 @@
   async function showArtifactDetails(artifactId) {
     try {
       const res = await fetch(`/api/artifacts/${encodeURIComponent(artifactId)}`, { headers: getHeaders() });
-      if (res.ok) {
-        const art = await res.json();
-        alert(`Artifact: ${art.name}\n\nContent:\n${art.content || art.contentUri}`);
+      if (!res.ok) {
+        showToast("Failed to load artifact", "error");
+        return;
       }
-    } catch {}
+      const art = await res.json();
+      activeArtifactDetail = art;
+      const modal = document.getElementById("artifact-modal");
+      document.getElementById("artifact-modal-title").textContent = art.name || art.artifactId;
+      document.getElementById("artifact-modal-subtitle").textContent = `${art.artifactId} • Produced by ${art.producedBy}`;
+      const visibility = Array.isArray(art.visibleToRoles) ? art.visibleToRoles.join(", ") : art.visibleToRoles;
+      document.getElementById("artifact-modal-meta").innerHTML = `
+        <span class="badge badge-violet">${escapeHtml(art.type)}</span>
+        <span class="badge badge-cyan">Visible: ${escapeHtml(String(visibility))}</span>
+        <span class="badge">SHA-256: ${escapeHtml(String(art.contentHash || "").slice(0, 14))}...</span>
+      `;
+      document.getElementById("artifact-modal-content").textContent = art.content ?? art.contentUri ?? "(empty)";
+      modal.style.display = "flex";
+    } catch (e) {
+      showToast(`Error: ${e.message}`, "error");
+    }
   }
 
   // Policies
@@ -700,10 +722,165 @@
       connectSse();
       showToast("Token updated", "success");
     });
+
+    // Policy Modal
+    const policyModal = document.getElementById("policy-modal");
+    const policySubject = document.getElementById("policy-subject-select");
+    const policyMsgFields = document.getElementById("policy-message-fields");
+    const policyTaskFields = document.getElementById("policy-task-fields");
+    policySubject?.addEventListener("change", () => {
+      const isTask = policySubject.value === "task";
+      if (policyMsgFields) policyMsgFields.style.display = isTask ? "none" : "block";
+      if (policyTaskFields) policyTaskFields.style.display = isTask ? "block" : "none";
+    });
+    document.getElementById("policy-modal-close")?.addEventListener("click", () => (policyModal.style.display = "none"));
+    document.getElementById("policy-cancel-btn")?.addEventListener("click", () => (policyModal.style.display = "none"));
+    document.getElementById("policy-save-btn")?.addEventListener("click", async () => {
+      const subject = document.getElementById("policy-subject-select").value;
+      const rule = {
+        subject,
+        priority: parseInt(document.getElementById("policy-priority-input").value || "100", 10),
+        action: document.getElementById("policy-action-select").value,
+      };
+      const id = document.getElementById("policy-id-input").value.trim();
+      const fromRole = document.getElementById("policy-from-role-input").value.trim();
+      const toRole = document.getElementById("policy-to-role-input").value.trim();
+      const riskRaw = document.getElementById("policy-risk-tags-input").value.trim();
+      if (id) rule.id = id;
+      if (fromRole) rule.from_role = fromRole;
+      if (toRole) rule.to_role = toRole;
+      if (riskRaw) {
+        rule.risk_tags = riskRaw.split(",").map((s) => s.trim()).filter(Boolean);
+      }
+      if (subject === "message") {
+        const msgType = document.getElementById("policy-message-type-select").value;
+        if (msgType) rule.message_type = msgType;
+      } else {
+        const fromStatus = document.getElementById("policy-from-status-select").value;
+        const toStatus = document.getElementById("policy-to-status-select").value;
+        if (fromStatus) rule.from_status = fromStatus;
+        if (toStatus) rule.to_status = toStatus;
+      }
+
+      try {
+        const res = await fetch("/api/policies", {
+          method: "POST",
+          headers: getHeaders(),
+          body: JSON.stringify(rule),
+        });
+        if (res.ok) {
+          showToast("Policy rule saved", "success");
+          policyModal.style.display = "none";
+          loadPolicies();
+        } else {
+          const err = await res.json().catch(() => ({}));
+          showToast(`Failed to save policy: ${err.message || res.status}`, "error");
+        }
+      } catch (e) {
+        showToast(`Error: ${e.message}`, "error");
+      }
+    });
+
+    // Task Modal
+    const taskModal = document.getElementById("task-modal");
+    document.getElementById("task-modal-close")?.addEventListener("click", () => (taskModal.style.display = "none"));
+    document.getElementById("task-cancel-btn")?.addEventListener("click", () => (taskModal.style.display = "none"));
+    document.getElementById("task-save-btn")?.addEventListener("click", async () => {
+      const title = document.getElementById("task-title-input").value.trim();
+      if (!title) {
+        showToast("Task title is required", "error");
+        return;
+      }
+      const description = document.getElementById("task-description-input").value.trim();
+      const createdBy = document.getElementById("task-created-by-select").value;
+      const assignedTo = document.getElementById("task-assigned-to-select").value;
+      try {
+        const res = await fetch("/api/tasks", {
+          method: "POST",
+          headers: getHeaders(),
+          body: JSON.stringify({
+            title,
+            ...(description ? { description } : {}),
+            ...(createdBy ? { createdBy } : {}),
+            ...(assignedTo ? { assignedTo } : {}),
+          }),
+        });
+        if (res.ok) {
+          showToast("Task created", "success");
+          taskModal.style.display = "none";
+          loadTasks();
+        } else {
+          const err = await res.json().catch(() => ({}));
+          showToast(`Failed to create task: ${err.message || res.status}`, "error");
+        }
+      } catch (e) {
+        showToast(`Error: ${e.message}`, "error");
+      }
+    });
+
+    // Artifact Viewer Modal
+    const artifactModal = document.getElementById("artifact-modal");
+    document.getElementById("artifact-modal-close")?.addEventListener("click", () => (artifactModal.style.display = "none"));
+    document.getElementById("artifact-done-btn")?.addEventListener("click", () => (artifactModal.style.display = "none"));
+    document.getElementById("artifact-copy-btn")?.addEventListener("click", async () => {
+      if (!activeArtifactDetail) return;
+      try {
+        await navigator.clipboard.writeText(activeArtifactDetail.content ?? activeArtifactDetail.contentUri ?? "");
+        showToast("Artifact content copied", "success");
+      } catch {
+        showToast("Clipboard unavailable", "error");
+      }
+    });
+    document.getElementById("artifact-download-btn")?.addEventListener("click", async () => {
+      if (!activeArtifactDetail) return;
+      try {
+        const res = await fetch(`/api/artifacts/${encodeURIComponent(activeArtifactDetail.artifactId)}/content?download=1`, {
+          headers: getHeaders(),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = activeArtifactDetail.name || `${activeArtifactDetail.artifactId}.txt`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      } catch (e) {
+        showToast(`Download failed: ${e.message}`, "error");
+      }
+    });
   }
 
   function setupButtons() {
     document.getElementById("refresh-approvals-btn")?.addEventListener("click", () => loadApprovals());
+
+    document.getElementById("create-policy-btn")?.addEventListener("click", () => {
+      document.getElementById("policy-id-input").value = "";
+      document.getElementById("policy-priority-input").value = "100";
+      document.getElementById("policy-from-role-input").value = "";
+      document.getElementById("policy-to-role-input").value = "";
+      document.getElementById("policy-risk-tags-input").value = "";
+      document.getElementById("policy-modal").style.display = "flex";
+    });
+
+    document.getElementById("create-task-btn")?.addEventListener("click", () => {
+      const roles = configuredRoles.length > 0 ? configuredRoles : ["architect", "developer"];
+      const createdBySelect = document.getElementById("task-created-by-select");
+      const assignedToSelect = document.getElementById("task-assigned-to-select");
+      if (createdBySelect) {
+        createdBySelect.innerHTML = roles.map((r) => `<option value="${escapeHtml(r)}">${escapeHtml(r)}</option>`).join("");
+      }
+      if (assignedToSelect) {
+        assignedToSelect.innerHTML = `<option value="">Unassigned</option>` +
+          roles.map((r) => `<option value="${escapeHtml(r)}">${escapeHtml(r)}</option>`).join("");
+        if (roles.length > 1) assignedToSelect.value = roles[1];
+      }
+      document.getElementById("task-title-input").value = "";
+      document.getElementById("task-description-input").value = "";
+      document.getElementById("task-modal").style.display = "flex";
+    });
 
     document.getElementById("export-audit-btn")?.addEventListener("click", async () => {
       try {
@@ -740,6 +917,9 @@
       if (!q) {
         renderApprovals(currentApprovals);
         renderTasks(currentTasks);
+        renderInboxMessages();
+        renderArtifacts(currentArtifacts);
+        renderPolicies(currentPolicies);
         return;
       }
 
@@ -754,9 +934,51 @@
         const filtered = currentTasks.filter((t) =>
           t.title.toLowerCase().includes(q) ||
           t.status.toLowerCase().includes(q) ||
-          t.createdBy.toLowerCase().includes(q)
+          t.createdBy.toLowerCase().includes(q) ||
+          (t.assignedTo && t.assignedTo.toLowerCase().includes(q))
         );
         renderTasks(filtered);
+      } else if (activeTab === "inboxes") {
+        const container = document.getElementById("inbox-messages-container");
+        if (!container || !activeRole) return;
+        const filtered = currentMessages.filter((m) =>
+          m.toRole === activeRole &&
+          (m.status === "delivered" || m.status === "acknowledged") &&
+          (m.fromRole.toLowerCase().includes(q) ||
+            m.type.toLowerCase().includes(q) ||
+            JSON.stringify(m.payload).toLowerCase().includes(q))
+        );
+        container.innerHTML = filtered.length === 0
+          ? `<div class="empty-state">No matching messages for <strong>${escapeHtml(activeRole)}</strong>.</div>`
+          : filtered.map((m) => `
+            <div class="card">
+              <div class="card-header">
+                <div class="card-meta">
+                  <span class="role-badge">${escapeHtml(m.fromRole)}</span>
+                  <span style="font-size: 0.8rem; color: var(--text-muted);">${escapeHtml(m.createdAt)}</span>
+                </div>
+                <span class="badge ${getStatusBadgeClass(m.status)}">${escapeHtml(m.status)}</span>
+              </div>
+              <div class="card-payload">${escapeHtml(typeof m.payload === "string" ? m.payload : JSON.stringify(m.payload, null, 2))}</div>
+            </div>
+          `).join("");
+      } else if (activeTab === "artifacts") {
+        const filtered = currentArtifacts.filter((a) =>
+          a.name.toLowerCase().includes(q) ||
+          a.type.toLowerCase().includes(q) ||
+          a.producedBy.toLowerCase().includes(q) ||
+          a.artifactId.toLowerCase().includes(q)
+        );
+        renderArtifacts(filtered);
+      } else if (activeTab === "policies") {
+        const filtered = currentPolicies.filter((p) =>
+          p.id.toLowerCase().includes(q) ||
+          p.subject.toLowerCase().includes(q) ||
+          p.action.toLowerCase().includes(q) ||
+          (p.message_type && p.message_type.toLowerCase().includes(q)) ||
+          (p.risk_tags && p.risk_tags.some((t) => t.toLowerCase().includes(q)))
+        );
+        renderPolicies(filtered);
       }
     });
   }

@@ -95,6 +95,11 @@ describe("stdio-adapter", () => {
       const text = whoamiRes.content[0]?.type === "text" ? whoamiRes.content[0].text : "";
       expect(text).toContain("Adapter Test Corp");
       expect(text).toContain("architect");
+
+      const resources = await client.listResources();
+      expect(resources.resources.map((r) => r.uri)).toContain("agentcorp://role/self");
+      const prompts = await client.listPrompts();
+      expect(prompts.prompts.map((p) => p.name)).toContain("work-loop");
     } finally {
       await client.close();
       await proxyServer.close();
